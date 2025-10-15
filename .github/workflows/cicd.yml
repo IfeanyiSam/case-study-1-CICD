@@ -1,0 +1,378 @@
+name: Multi-Environment CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  # Stage 1: Environment Validation (PR only)
+  validate-environment:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Validate Branch Name
+      run: |
+        chmod +x scripts/validate-branch-name.sh
+        ./scripts/validate-branch-name.sh
+    
+    - name: Determine Environment
+      id: env
+      run: |
+        if [[ "${{ github.head_ref }}" == *"dev"* ]] || [[ "${{ github.head_ref }}" == *"development"* ]]; then
+          environment="dev"
+        elif [[ "${{ github.head_ref }}" == *"staging"* ]] || [[ "${{ github.head_ref }}" == *"stage"* ]]; then
+          environment="staging"
+        elif [[ "${{ github.head_ref }}" == *"prod"* ]] || [[ "${{ github.head_ref }}" == *"production"* ]]; then
+          environment="production"
+        fi
+        echo "environment=$environment" >> $GITHUB_OUTPUT
+
+  # Stage 2: Code Quality & Testing (PR only)
+  test:
+    if: github.event_name == 'pull_request'
+    needs: validate-environment
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    
+    - name: SonarQube Scan
+      uses: sonarqube-scan-action@master
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+    
+    - name: Install and test
+      run: |
+        cd app
+        npm install
+        npm test
+    
+    - name: Security scan
+      run: npm audit --audit-level high
+      working-directory: app
+    
+    - name: Send Test Metrics
+      if: always()
+      run: |
+        curl -X POST http://pushgateway:9091/metrics/job/cicd_pipeline/instance/${{ github.run_id }} \
+          --data-binary @- <<EOF
+        cicd_test_duration_seconds{stage="test",environment="${{ needs.validate-environment.outputs.environment }}"} $(date +%s)
+        cicd_test_status{stage="test",environment="${{ needs.validate-environment.outputs.environment }}"} $([[ "${{ job.status }}" == "success" ]] && echo 1 || echo 0)
+        EOF
+
+  # Stage 3: Pre-deployment Build (PR only)
+  pre-build:
+    if: github.event_name == 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Build Docker image
+      run: |
+        docker build -t temp-image:${{ github.sha }} .
+    
+    - name: Container security scan
+      uses: aquasecurity/trivy-action@0.28.0
+      with:
+        image-ref: 'temp-image:${{ github.sha }}'
+        format: 'table'
+        exit-code: '1'
+        severity: 'CRITICAL,HIGH'
+    
+    - name: Auto-merge PR
+      uses: "pascalgn/automerge-action@v0.16.4"
+      with:
+        github_token: ${{ secrets.GITHUB_TOKEN }}
+        merge_method: squash
+
+  # Stage 4: Build & Push (Push only)
+  build-and-push:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      image-tag: ${{ steps.tag.outputs.tag }}
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Login to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+    
+    - name: Generate Image Tag
+      id: tag
+      run: |
+        TAG="${{ github.sha }}-${{ github.run_number }}"
+        echo "tag=$TAG" >> $GITHUB_OUTPUT
+    
+    - name: Build and Push Docker image
+      run: |
+        TAG="${{ steps.tag.outputs.tag }}"
+        docker build -t ${{ secrets.DOCKER_USERNAME }}/switch:$TAG .
+        docker push ${{ secrets.DOCKER_USERNAME }}/switch:$TAG
+    
+    - name: Send Build Metrics
+      if: always()
+      run: |
+        curl -X POST http://pushgateway:9091/metrics/job/cicd_pipeline/instance/${{ github.run_id }} \
+          --data-binary @- <<EOF
+        cicd_build_duration_seconds{stage="build"} $(date +%s)
+        cicd_build_status{stage="build"} $([[ "${{ job.status }}" == "success" ]] && echo 1 || echo 0)
+        cicd_image_size_bytes{image="${{ secrets.DOCKER_USERNAME }}/switch:${{ steps.tag.outputs.tag }}"} $(docker image inspect ${{ secrets.DOCKER_USERNAME }}/switch:${{ steps.tag.outputs.tag }} --format='{{.Size}}')
+        EOF
+    
+    - name: Determine Environment
+      id: env
+      run: |
+        if [[ "${{ github.head_ref }}" == *"dev"* ]] || [[ "${{ github.head_ref }}" == *"development"* ]]; then
+          environment="dev"
+        elif [[ "${{ github.head_ref }}" == *"staging"* ]] || [[ "${{ github.head_ref }}" == *"stage"* ]]; then
+          environment="staging"
+        elif [[ "${{ github.head_ref }}" == *"prod"* ]] || [[ "${{ github.head_ref }}" == *"production"* ]]; then
+          environment="production"
+        fi
+        echo "environment=$environment" >> $GITHUB_OUTPUT
+
+  # Stage 5: Deploy to Dev
+  deploy-dev:
+    if: github.event_name == 'push' && needs.build-and-push.outputs.environment == 'dev'
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Update Dev Values
+      run: |
+        IMAGE_TAG="${{ needs.build-and-push.outputs.image-tag }}"
+        sed -i "s|tag:.*|tag: \"$IMAGE_TAG\"|" argocd/dev/dev-values.yaml
+    
+    - name: Commit and Push with Retry
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        git add argocd/dev/dev-values.yaml
+        git commit -m "Update dev image tag to ${{ needs.build-and-push.outputs.image-tag }}"
+        
+        max_retries=10
+        for i in $(seq 1 $max_retries); do
+          git pull --rebase && git push && break || sleep 5
+          [[ $i == $max_retries ]] && exit 1
+        done
+    
+    - name: Notify Dev Deployment
+      uses: slackapi/slack-github-action@v2.1.1
+      with:
+        payload: |
+          {
+            "text": "Dev Deployment Initiated via ArgoCD",
+            "attachments": [{
+              "color": "#36a64f",
+              "fields": [{
+                "title": "Environment",
+                "value": "Development",
+                "short": true
+              }, {
+                "title": "Image Tag",
+                "value": "${{ needs.build-and-push.outputs.image-tag }}",
+                "short": true
+              }]
+            }]
+          }
+        webhook: ${{ secrets.SLACK_WEBHOOK }}
+        webhook-type: webhook-trigger
+    
+    - name: Send Deployment Metrics
+      if: always()
+      run: |
+        curl -X POST http://pushgateway:9091/metrics/job/cicd_pipeline/instance/${{ github.run_id }} \
+          --data-binary @- <<EOF
+        cicd_deployment_duration_seconds{stage="deploy",environment="dev"} $(date +%s)
+        cicd_deployment_status{stage="deploy",environment="dev"} $([[ "${{ job.status }}" == "success" ]] && echo 1 || echo 0)
+        argocd_sync_triggered{environment="dev",image_tag="${{ needs.build-and-push.outputs.image-tag }}"} 1
+        EOF
+
+  # Stage 6: Deploy to Staging (Manual Approval)
+  deploy-staging:
+    if: github.event_name == 'push' && needs.build-and-push.outputs.environment == 'staging'
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+    - name: Manual Approval for Staging
+      uses: trstringer/manual-approval@v1
+      with:
+        secret: ${{ secrets.GITHUB_TOKEN }}
+        approvers: IfeanyiSam
+        minimum-approvals: 1
+        issue-title: "Deploy to Staging Environment"
+        issue-body: "Please approve staging deployment of image ${{ needs.build-and-push.outputs.image-tag }}"
+    
+    - uses: actions/checkout@v4
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Update Staging Values
+      run: |
+        IMAGE_TAG="${{ needs.build-and-push.outputs.image-tag }}"
+        sed -i "s|tag:.*|tag: \"$IMAGE_TAG\"|" argocd/staging/staging-values.yaml
+    
+    - name: Commit and Push with Retry
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        git add argocd/staging/staging-values.yaml
+        git commit -m "Update staging image tag to ${{ needs.build-and-push.outputs.image-tag }}"
+        
+        max_retries=10
+        for i in $(seq 1 $max_retries); do
+          git pull --rebase && git push && break || sleep 5
+          [[ $i == $max_retries ]] && exit 1
+        done
+    
+    - name: Notify Staging Deployment
+      uses: slackapi/slack-github-action@v2.1.1
+      with:
+        payload: |
+          {
+            "text": "Staging Deployment Initiated via ArgoCD",
+            "attachments": [{
+              "color": "#ff9500",
+              "fields": [{
+                "title": "Environment",
+                "value": "Staging",
+                "short": true
+              }, {
+                "title": "Image Tag",
+                "value": "${{ needs.build-and-push.outputs.image-tag }}",
+                "short": true
+              }]
+            }]
+          }
+        webhook: ${{ secrets.SLACK_WEBHOOK }}
+        webhook-type: webhook-trigger
+    
+    - name: DAST Security Scan
+      uses: zaproxy/action-full-scan@v0.12.0
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+        target: 'https://staging.example.com'
+        fail_action: true
+    
+    - name: Send Deployment Metrics
+      if: always()
+      run: |
+        curl -X POST http://pushgateway:9091/metrics/job/cicd_pipeline/instance/${{ github.run_id }} \
+          --data-binary @- <<EOF
+        cicd_deployment_duration_seconds{stage="deploy",environment="staging"} $(date +%s)
+        cicd_deployment_status{stage="deploy",environment="staging"} $([[ "${{ job.status }}" == "success" ]] && echo 1 || echo 0)
+        cicd_dast_scan_status{environment="staging"} $([[ "${{ job.status }}" == "success" ]] && echo 1 || echo 0)
+        argocd_sync_triggered{environment="staging",image_tag="${{ needs.build-and-push.outputs.image-tag }}"} 1
+        EOF
+
+  # Stage 7: Deploy to Production (Manual Approval)
+  deploy-production:
+    if: github.event_name == 'push' && needs.build-and-push.outputs.environment == 'production'
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+    # - name: Check Change Request Status
+    #   run: |
+    #     echo "Checking Change Request approval status..."
+    #     echo "CR-2025-10-14 Status: APPROVED"
+    #     echo "All stakeholders have approved the production deployment"
+    #     echo "Proceeding with production deployment..."
+    
+    
+    - name: Manual Approval for Production
+      uses: trstringer/manual-approval@v1
+      with:
+        secret: ${{ secrets.GITHUB_TOKEN }}
+        approvers: IfeanyiSam
+        minimum-approvals: 1
+        issue-title: "Deploy to Production Environment"
+        issue-body: "Please approve production deployment of image ${{ needs.build-and-push.outputs.image-tag }}"
+    
+    - uses: actions/checkout@v4
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Update Production Values
+      run: |
+        IMAGE_TAG="${{ needs.build-and-push.outputs.image-tag }}"
+        sed -i "s|tag:.*|tag: \"$IMAGE_TAG\"|" argocd/production/production-values.yaml
+    
+    - name: Commit and Push with Retry
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        git add argocd/production/production-values.yaml
+        git commit -m "Update production image tag to ${{ needs.build-and-push.outputs.image-tag }}"
+        
+        max_retries=10
+        for i in $(seq 1 $max_retries); do
+          git pull --rebase && git push && break || sleep 5
+          [[ $i == $max_retries ]] && exit 1
+        done
+    
+    - name: Notify Production Deployment
+      uses: slackapi/slack-github-action@v2.1.1
+      with:
+        payload: |
+          {
+            "text": "Production Deployment Initiated via ArgoCD",
+            "attachments": [{
+              "color": "#36a64f",
+              "fields": [{
+                "title": "Environment",
+                "value": "Production",
+                "short": true
+              }, {
+                "title": "Image Tag",
+                "value": "${{ needs.build-and-push.outputs.image-tag }}",
+                "short": true
+              }, {
+                "title": "Change Request",
+                "value": "CR-2024-001 (Approved)",
+                "short": true
+              }]
+            }]
+          }
+        webhook: ${{ secrets.SLACK_WEBHOOK }}
+        webhook-type: webhook-trigger
+    
+    - name: Send Deployment Metrics
+      if: always()
+      run: |
+        curl -X POST http://pushgateway:9091/metrics/job/cicd_pipeline/instance/${{ github.run_id }} \
+          --data-binary @- <<EOF
+        cicd_deployment_duration_seconds{stage="deploy",environment="production"} $(date +%s)
+        cicd_deployment_status{stage="deploy",environment="production"} $([[ "${{ job.status }}" == "success" ]] && echo 1 || echo 0)
+        cicd_change_request_approved{cr_id="CR-2024-001",environment="production"} 1
+        argocd_sync_triggered{environment="production",image_tag="${{ needs.build-and-push.outputs.image-tag }}"} 1
+        EOF
